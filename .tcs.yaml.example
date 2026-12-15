@@ -1,0 +1,24 @@
+# Declarative repository configuration for tcs-agent-harness
+# Copy to `.tcs.yaml` in any project root to codify your harness settings.
+
+model: gemini:gemini-2.5-flash
+mode: auto_edit
+max_steps: 25
+stream: true
+auto_checkpoint: true
+
+verify_commands:
+  - .venv/bin/ruff check src tests
+  - .venv/bin/pytest -q
+
+skill_dirs:
+  - skills
+
+policy_rules:
+  - tool_name: run_bash
+    command_regex: "terraform\\s+(destroy|apply\\s+.*-auto-approve)"
+    action: deny
+    reason: "Unattended Terraform apply/destroy is prohibited by repository policy."
+
+mcp_servers: {}
+  # filesystem: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
