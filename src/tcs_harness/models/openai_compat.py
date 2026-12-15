@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -137,4 +138,101 @@ class OpenAICompatibleProvider:
             ),
             model=data.get("model", self.model_name),
             stop_reason=choice.get("finish_reason") or "stop",
+        )
+
+    async def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec] | None = None,
+        system_prompt: str = "",
+        temperature: float = 0.1,
+    ) -> AsyncIterator[str | ModelResponse]:
+        if self._require_api_key and not self._api_key:
+            raise RuntimeError("OPENAI_API_KEY is not set.")
+
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "temperature": temperature,
+            "stream": True,
+            "messages": self._format_messages(messages, system_prompt),
+        }
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    },
+                }
+                for t in tools
+            ]
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+
+        text_chunks: list[str] = []
+        tc_accum: dict[int, dict[str, str]] = {}
+        finish_reason = "stop"
+        usage = TokenUsage()
+
+        async with (
+            httpx.AsyncClient(timeout=120.0) as client,
+            client.stream(
+                "POST", f"{self._base_url}/chat/completions", headers=headers, json=payload
+            ) as resp,
+        ):
+            resp.raise_for_status()
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                event = json.loads(data_str)
+                if event.get("usage"):
+                    u = event["usage"]
+                    usage = TokenUsage(
+                        input_tokens=u.get("prompt_tokens", 0),
+                        output_tokens=u.get("completion_tokens", 0),
+                    )
+                choices = event.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                if choices[0].get("finish_reason"):
+                    finish_reason = choices[0]["finish_reason"]
+                if delta.get("content"):
+                    piece = str(delta["content"])
+                    text_chunks.append(piece)
+                    yield piece
+                for tc_delta in delta.get("tool_calls") or []:
+                    idx = int(tc_delta.get("index", 0))
+                    slot = tc_accum.setdefault(idx, {"id": "", "name": "", "args": ""})
+                    if tc_delta.get("id"):
+                        slot["id"] = tc_delta["id"]
+                    fn = tc_delta.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["args"] += fn["arguments"]
+
+        tool_calls: list[ToolCall] = []
+        for idx in sorted(tc_accum):
+            slot = tc_accum[idx]
+            try:
+                parsed = json.loads(slot["args"]) if slot["args"] else {}
+            except json.JSONDecodeError:
+                parsed = {"_raw": slot["args"]}
+            tool_calls.append(ToolCall(id=slot["id"] or f"tc_{idx}", name=slot["name"], arguments=parsed))
+
+        yield ModelResponse(
+            content="".join(text_chunks),
+            tool_calls=tool_calls,
+            usage=usage,
+            model=self.model_name,
+            stop_reason=finish_reason,
         )
