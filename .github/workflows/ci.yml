@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   lint-and-test:
-    name: Ruff & Pytest (Python ${{ matrix.python-version }})
+    name: Ruff, Pytest & Harness Evals (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -31,6 +31,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
 
       - name: Install package and dev dependencies
         run: |
@@ -43,8 +44,9 @@ jobs:
       - name: Run Pytest suite
         run: .venv/bin/pytest -v
 
-      - name: Smoke test CLI entrypoints
+      - name: Run Harness Evaluation Suite & CLI smoke tests
         run: |
           .venv/bin/tcs doctor
           .venv/bin/tcs skills
-          .venv/bin/tcs run --model mock:ci "Verify CI harness execution"
+          .venv/bin/tcs eval --model reference --suite evals/core_benchmark.yaml
+          .venv/bin/tcs run --model mock:ci --stream "Verify CI streaming harness execution"
