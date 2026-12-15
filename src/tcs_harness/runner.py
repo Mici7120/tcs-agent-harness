@@ -19,7 +19,7 @@ from tcs_harness.policy.engine import ApprovalMode, PolicyAction, PolicyEngine
 from tcs_harness.policy.hooks import HookManager
 from tcs_harness.tools.builtins import register_builtin_tools
 from tcs_harness.tools.registry import ToolRegistry
-from tcs_harness.types import HarnessConfig, Message, Role, TokenUsage, ToolResult
+from tcs_harness.types import HarnessConfig, Message, ModelResponse, Role, TokenUsage, ToolResult
 
 DEFAULT_BASE_PROMPT = """You are an autonomous software engineering & operations agent running inside `tcs-agent-harness`.
 Operate methodically:
@@ -125,8 +125,14 @@ class AgentRunner:
         self,
         prompt: str,
         history: list[Message] | None = None,
+        resume: bool = False,
     ) -> RunResult:
-        messages: list[Message] = list(history) if history else []
+        if history is not None:
+            messages: list[Message] = list(history)
+        elif resume:
+            messages = self.session_store.load_messages()
+        else:
+            messages = []
         messages.append(Message(role=Role.USER, content=prompt))
         system_prompt = self.build_system_prompt()
         run_events: list[HarnessEvent] = []
@@ -141,6 +147,7 @@ class AgentRunner:
                 step=0,
                 model=self.provider.model_name,
                 prompt=prompt[:500],
+                resumed=resume,
             )
 
             for step in range(1, self.config.max_steps + 1):
@@ -158,16 +165,29 @@ class AgentRunner:
                         summarized_count=compaction.summarized_count,
                     )
 
-                # 2. Model generation
+                # 2. Model generation (batch or live streaming)
                 tool_specs = self.tools.list_specs(
                     read_only_only=(self.policy.mode == ApprovalMode.READ_ONLY)
                 )
-                response = await self.provider.generate(
-                    messages=messages,
-                    tools=tool_specs,
-                    system_prompt=system_prompt,
-                    temperature=self.config.temperature,
-                )
+                response: ModelResponse | None = None
+                if self.config.stream and hasattr(self.provider, "generate_stream"):
+                    async for item in self.provider.generate_stream(
+                        messages=messages,
+                        tools=tool_specs,
+                        system_prompt=system_prompt,
+                        temperature=self.config.temperature,
+                    ):
+                        if isinstance(item, str):
+                            self.emit(EventType.MODEL_STREAM_CHUNK, step=step, delta=item)
+                        else:
+                            response = item
+                if response is None:
+                    response = await self.provider.generate(
+                        messages=messages,
+                        tools=tool_specs,
+                        system_prompt=system_prompt,
+                        temperature=self.config.temperature,
+                    )
                 self.total_usage.add(response.usage)
 
                 self.emit(
@@ -249,6 +269,14 @@ class AgentRunner:
                         approved = decision.action == PolicyAction.ALLOW
 
                         if decision.action == PolicyAction.ASK:
+                            self.emit(
+                                EventType.APPROVAL_REQUESTED,
+                                step=step,
+                                call_id=call.id,
+                                tool=call.name,
+                                arguments=call.arguments,
+                                reason=decision.reason,
+                            )
                             approved = await self.confirmation_bus.request_confirmation(
                                 ConfirmationRequest(
                                     agent_name=self.config.agent_name,

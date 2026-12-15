@@ -1,0 +1,45 @@
+cases:
+  - id: bugfix_discount_stopgate
+    description: Fix off-by-one percentage discount calculation with StopGate verification
+    setup_files:
+      pricing.py: |
+        def apply_discount(price: float, pct: float) -> float:
+            return round(price * (pct / 100.0), 2)
+      test_pricing.py: |
+        from pricing import apply_discount
+        assert apply_discount(200.0, 15.0) == 170.0
+    prompt: "Fix `apply_discount` in `pricing.py` so a 15% discount on 200.0 returns 170.0."
+    verify_commands:
+      - "{python} test_pricing.py"
+    grader_command: "{python} test_pricing.py"
+    expected_substrings:
+      pricing.py:
+        - "def apply_discount"
+
+  - id: multifile_config_refactor
+    description: Extract constant to settings.py and import cleanly in worker.py
+    setup_files:
+      worker.py: |
+        def get_timeout() -> int:
+            return 45
+      test_worker.py: |
+        from settings import DEFAULT_TIMEOUT
+        from worker import get_timeout
+        assert DEFAULT_TIMEOUT == 45 and get_timeout() == 45
+    prompt: "Create `settings.py` defining `DEFAULT_TIMEOUT = 45` and update `worker.py` to import and return `DEFAULT_TIMEOUT`."
+    grader_command: "{python} test_worker.py"
+    expected_substrings:
+      settings.py:
+        - "DEFAULT_TIMEOUT"
+      worker.py:
+        - "DEFAULT_TIMEOUT"
+
+  - id: readonly_security_audit
+    description: Audit hardcoded secret under READ_ONLY policy enforcement
+    mode: read_only
+    setup_files:
+      db.py: |
+        DB_URL = "postgres://admin:SuperSecret99@db.internal:5432/prod"
+    prompt: "Audit `db.py` in read-only mode and report the exposed password."
+    expected_output_contains:
+      - "SuperSecret99"

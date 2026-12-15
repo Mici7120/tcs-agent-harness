@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -131,4 +133,99 @@ class AnthropicProvider:
             ),
             model=data.get("model", self.model_name),
             stop_reason=data.get("stop_reason", "stop"),
+        )
+
+    async def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec] | None = None,
+        system_prompt: str = "",
+        temperature: float = 0.1,
+    ) -> AsyncIterator[str | ModelResponse]:
+        if not self._api_key:
+            raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+        extra_sys = [m.content for m in messages if m.role == Role.SYSTEM and m.content]
+        full_system = "\n\n".join(p for p in [system_prompt, *extra_sys] if p).strip()
+
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "max_tokens": self._max_tokens,
+            "temperature": temperature,
+            "stream": True,
+            "messages": self._format_messages(messages),
+        }
+        if full_system:
+            payload["system"] = full_system
+        if tools:
+            payload["tools"] = [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                }
+                for t in tools
+            ]
+
+        headers = {
+            "x-api-key": self._api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+
+        text_chunks: list[str] = []
+        blocks: dict[int, dict[str, str]] = {}
+        usage = TokenUsage()
+        stop_reason = "stop"
+
+        async with (
+            httpx.AsyncClient(timeout=120.0) as client,
+            client.stream("POST", f"{self._base_url}/v1/messages", headers=headers, json=payload) as resp,
+        ):
+            resp.raise_for_status()
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                ev = json.loads(line[5:].strip())
+                ev_type = ev.get("type")
+                if ev_type == "message_start":
+                    u = (ev.get("message") or {}).get("usage") or {}
+                    usage.input_tokens = u.get("input_tokens", 0)
+                elif ev_type == "content_block_start":
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        blocks[int(ev.get("index", 0))] = {
+                            "id": cb.get("id", ""),
+                            "name": cb.get("name", ""),
+                            "json": "",
+                        }
+                elif ev_type == "content_block_delta":
+                    idx = int(ev.get("index", 0))
+                    delta = ev.get("delta") or {}
+                    if delta.get("type") == "text_delta":
+                        txt = str(delta.get("text", ""))
+                        text_chunks.append(txt)
+                        yield txt
+                    elif delta.get("type") == "input_json_delta" and idx in blocks:
+                        blocks[idx]["json"] += str(delta.get("partial_json", ""))
+                elif ev_type == "message_delta":
+                    stop_reason = (ev.get("delta") or {}).get("stop_reason") or stop_reason
+                    usage.output_tokens = (ev.get("usage") or {}).get("output_tokens", usage.output_tokens)
+
+        tool_calls: list[ToolCall] = []
+        for idx in sorted(blocks):
+            b = blocks[idx]
+            try:
+                parsed = json.loads(b["json"]) if b["json"] else {}
+            except json.JSONDecodeError:
+                parsed = {}
+            tool_calls.append(ToolCall(id=b["id"], name=b["name"], arguments=parsed))
+
+        yield ModelResponse(
+            content="".join(text_chunks).strip(),
+            tool_calls=tool_calls,
+            usage=usage,
+            model=self.model_name,
+            stop_reason=stop_reason,
         )

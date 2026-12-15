@@ -114,3 +114,4 @@ class HarnessConfig(BaseModel):
     session_dir: Path | None = None
     agent_name: str = "root"
     system_prompt_extra: str = ""
+    stream: bool = False

@@ -1,45 +1,42 @@
-# `tcs-agent-harness`
+# `tcs-agent-harness` (v0.2.0)
 
 Motor modular open-source de **Agent Harness Engineering** en Python 3.12+, diseñado sintetizando la arquitectura real de los principales repositorios de **Google** y grandes referentes de la industria:
 
-- **Google ADK (`google/adk-python`)**: Flujo inmutable de eventos (`HarnessEvent`), persistencia de sesiones `.jsonl` y compactación automática de contexto por umbral de tokens con retención de cola (`ContextCompactor`).
-- **Google Gemini CLI (`google-gemini/gemini-cli`)**: Separación estricta entre core y UI, `PolicyEngine` declarativo (`ALLOW` / `ASK` / `DENY`), `ConfirmationBus` desacoplado y decoradores de modelo (`ScriptedModelProvider`, `RecordingModelProvider`) para pruebas deterministas.
-- **Pi (`earendil-works/pi`) & `SWE-agent/mini-swe-agent`**: Núcleo quirúrgico de herramientas mínimas (`read_file`, `write_file`, `edit_file`, `search_files`, `run_bash`) y ejecución sin estado por comando intercambiable entre proceso local y contenedor Docker.
-- **OpenAI Codex (`openai/codex`)**: Descubrimiento jerárquico de guías `AGENTS.md` y confinamiento estricto al workspace.
-- **Anthropic (`claude-code` & 3-Agent Harness Pattern)**: Carga progresiva bajo demanda de `SKILL.md` (`activate_skill`), sensores de verificación antes de finalizar (`CommandStopGate`), subagentes con contexto aislado y pipeline de 3 etapas (`Planner → Worker → Evaluator`).
+- **Google ADK (`google/adk-python`)**: Flujo inmutable de eventos (`HarnessEvent`), persistencia/reanudación de sesiones `.jsonl`, compactación automática de contexto (`ContextCompactor`) y suite reproducible de evaluación (`tcs eval`).
+- **Google Gemini CLI (`google-gemini/gemini-cli`)**: Separación estricta entre core y UI, `PolicyEngine` declarativo (`ALLOW` / `ASK` / `DENY`), `ConfirmationBus` local o remoto por HTTP y decoradores (`ScriptedModelProvider`, `RecordingModelProvider`).
+- **Pi (`earendil-works/pi`), `OpenCode` & `SWE-agent/mini-swe-agent`**: Núcleo quirúrgico de herramientas mínimas (`read_file`, `write_file`, `edit_file`, `search_files`, `run_bash`), streaming de tokens en vivo y servidor HTTP + Server-Sent Events (`tcs serve`).
+- **OpenAI Codex (`openai/codex`)**: Descubrimiento jerárquico de guías `AGENTS.md`, checkpoints reversibles en Git (`tcs undo`) y aislamiento en `git worktree` / Docker.
+- **Anthropic (`claude-code` & 3-Agent Harness Pattern)**: Carga progresiva bajo demanda de `SKILL.md` (`activate_skill`), sensores `CommandStopGate`, subagentes con contexto aislado y `ThreeStagePipeline` (`Planner → Worker → Evaluator`).
 
 ---
 
-## Arquitectura
-
-```text
-Agente Confiable = Modelo (Gemini / Claude / OpenAI / Local) + Harness (Guides + Loop + Policy + Sensors)
-```
+## Subsistemas Principales
 
 | Subsistema | Módulo | Responsabilidad |
 | :--- | :--- | :--- |
-| **1. Event Protocol** | `tcs_harness.events` | Stream inmutable `HarnessEvent` persistido en `.tcs/sessions/<id>/events.jsonl`. |
-| **2. Model Gateway** | `tcs_harness.models` | Adaptador nativo **Google Gemini** (`google-genai`), **Anthropic**, **OpenAI / Ollama / vLLM** y mocks deterministas. |
-| **3. Context & Skills** | `tcs_harness.context` | Carga automática de `AGENTS.md`, catálogo progresivo `SKILL.md` y `ContextCompactor`. |
-| **4. Minimal Tools + MCP** | `tcs_harness.tools`, `mcp` | 5 herramientas base con truncado spill-to-disk + cliente **MCP JSON-RPC 2.0 stdio**. |
-| **5. Policy & StopGates** | `tcs_harness.policy` | 4 modos (`read_only`, `strict_ask`, `auto_edit`, `autonomous`), `ConfirmationBus` y sensores `CommandStopGate`. |
-| **6. Environments** | `tcs_harness.env` | `LocalEnvironment` (confinado al workspace) y `DockerSandboxEnvironment` (`--network none`, límites de CPU/RAM). |
-| **7. Subagents & Pipeline** | `tcs_harness.subagents` | Delegación con ventana aislada (`researcher`, `planner`, `worker`, `evaluator`) y `ThreeStagePipeline`. |
+| **1. Event Protocol & Config** | `events`, `config` | Stream `HarnessEvent` (`.jsonl`) + configuración declarativa de repositorio en `.tcs.yaml`. |
+| **2. Streaming Model Gateway** | `models` | `generate()` + `generate_stream()` nativo en **Google Gemini**, **Anthropic**, **OpenAI / Ollama / vLLM** y mocks. |
+| **3. Context, Skills & Resume** | `context` | `AGENTS.md`, catálogo progresivo `SKILL.md` (4 skills incluidos), `ContextCompactor` y `--resume <session_id>`. |
+| **4. Minimal Tools + MCP** | `tools`, `mcp` | 5 herramientas base con truncado *spill-to-disk* + cliente **MCP JSON-RPC 2.0 stdio**. |
+| **5. Policy & StopGates** | `policy` | 4 modos (`read_only`, `strict_ask`, `auto_edit`, `autonomous`), `ConfirmationBus` y sensores `CommandStopGate`. |
+| **6. Environments & Git Undo** | `env` | `LocalEnvironment`, `DockerSandboxEnvironment`, `GitCheckpointManager` (`tcs undo`) y `GitWorktreeSandbox`. |
+| **7. Subagents, API & Evals** | `subagents`, `server`, `evals` | Subagentes aislados, `ThreeStagePipeline`, servidor **FastAPI + SSE (`tcs serve`)** y benchmark **`tcs eval`**. |
 
 ---
 
 ## Instalación Rápida
 
 ```bash
-uv venv .venv
+uv venv --allow-existing .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
-Diagnóstico del entorno y proveedores configurados:
+Diagnóstico, catálogo de skills y suite de evaluación del harness:
 
 ```bash
 .venv/bin/tcs doctor
 .venv/bin/tcs skills
+.venv/bin/tcs eval --model reference --suite evals/core_benchmark.yaml
 ```
 
 ---
@@ -47,62 +44,47 @@ Diagnóstico del entorno y proveedores configurados:
 ## Uso desde CLI (`tcs`)
 
 ```bash
-# 1. Ejecutar una tarea con Google Gemini y un sensor StopGate que exige que pytest pase antes de terminar
+# 1. Ejecutar tarea con streaming en vivo, checkpoint reversible en Git y sensor StopGate
 export GEMINI_API_KEY="tu-api-key"
 tcs run "Agrega validación de entrada en utils.py y su test unitario" \
   --model gemini:gemini-2.5-flash \
+  --stream \
+  --checkpoint \
   --verify-cmd "pytest -q"
 
-# 2. Sesión interactiva multi-turno en terminal
-tcs chat --model gemini:gemini-2.5-pro
+# 2. Reanudar una sesión previa o deshacer cambios al último checkpoint Git
+tcs sessions
+tcs chat --resume <SESSION_ID> --stream
+tcs checkpoints
+tcs undo
 
-# 3. Ejecutar comandos bash dentro de un contenedor Docker aislado (--network none)
-tcs run "Analiza y corrige el script de procesamiento" --docker -y
+# 3. Ejecutar en un Git Worktree aislado o contenedor Docker (--network none)
+tcs run "Experimenta refactorizando el módulo de caché" --worktree refactor-cache -y
+tcs run "Analiza y corrige el script" --docker -y
 
-# 4. Pipeline autónomo de 3 etapas (Planner -> Worker -> Evaluator independiente)
-tcs pipeline "Implementa un módulo cache LRU con tests completos" --model gemini:gemini-2.5-flash -y
+# 4. Levantar el servidor HTTP + SSE con ConfirmationBus remoto (para Web UI / IDE / Slack)
+tcs serve --host 127.0.0.1 --port 8420 --model gemini:gemini-2.5-flash
 
-# 5. Usar modelos locales vía Ollama o compatibles con OpenAI / Anthropic
-tcs run "Explica la arquitectura de este repositorio" --model ollama:qwen2.5-coder
+# 5. Medir el rendimiento de cualquier modelo en la suite de evaluación del harness
+tcs eval --model gemini:gemini-2.5-flash --suite evals/core_benchmark.yaml --json-out eval_report.json
 ```
 
 ---
 
-## Uso como SDK en Python
+## API HTTP + Server-Sent Events (`tcs serve`)
 
-```python
-import asyncio
-from pathlib import Path
-from tcs_harness import (
-    AgentRunner,
-    ApprovalMode,
-    AutoApproveBus,
-    CommandStopGate,
-    HarnessConfig,
-    HookManager,
-    PolicyEngine,
-    register_subagent_tool,
-)
+- `GET /health` — Estado y versión del servidor.
+- `GET /skills` — Catálogo de `SKILL.md` descubiertos en el workspace.
+- `GET /sessions` y `GET /sessions/{session_id}` — Historial JSONL completo de mensajes y eventos.
+- `POST /runs` — Inicia una ejecución asíncrona (`stream`, `mode`, `resume_session_id`, `verify_commands`).
+- `GET /runs/{run_id}/events` — Stream SSE (`text/event-stream`) en tiempo real con `model_stream_chunk`, `approval_requested`, `tool_result` y `run_completed`.
+- `POST /runs/{run_id}/confirm` — Aprueba o rechaza remotamente una herramienta pausada en estado `ASK` (`{"call_id": "...", "approved": true}`).
 
-async def main() -> None:
-    cfg = HarnessConfig(
-        model="gemini:gemini-2.5-flash",
-        workspace=Path("."),
-        max_steps=20,
-    )
-    runner = AgentRunner(
-        config=cfg,
-        policy=PolicyEngine(mode=ApprovalMode.AUTO_EDIT),
-        confirmation_bus=AutoApproveBus(),
-        hooks=HookManager(stop_gates=[CommandStopGate(".venv/bin/pytest -q")]),
-    )
-    register_subagent_tool(runner)
+---
 
-    result = await runner.run("Inspecciona los skills disponibles y resume la arquitectura.")
-    print(result.final_output)
+## Configuración Declarativa por Repositorio (`.tcs.yaml`)
 
-asyncio.run(main())
-```
+Copia [.tcs.yaml.example](file:///home/antigravity/Mici7120/tcs-agent-harness/.tcs.yaml.example) a `.tcs.yaml` para definir modelo por defecto, `verify_commands` (StopGates automáticos), reglas regex de `PolicyEngine` (por ejemplo bloquear `terraform destroy`) y servidores MCP del proyecto.
 
 ---
 
@@ -111,4 +93,5 @@ asyncio.run(main())
 ```bash
 .venv/bin/pytest -v
 .venv/bin/ruff check src tests
+.venv/bin/tcs eval --model reference --suite evals/core_benchmark.yaml
 ```

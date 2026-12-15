@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -23,6 +23,14 @@ class ModelProvider(Protocol):
         system_prompt: str = "",
         temperature: float = 0.1,
     ) -> ModelResponse: ...
+
+    def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec] | None = None,
+        system_prompt: str = "",
+        temperature: float = 0.1,
+    ) -> AsyncIterator[str | ModelResponse]: ...
 
 
 class ScriptedModelProvider:
@@ -65,6 +73,25 @@ class ScriptedModelProvider:
             model=self.model_name,
         )
 
+    async def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec] | None = None,
+        system_prompt: str = "",
+        temperature: float = 0.1,
+    ) -> AsyncIterator[str | ModelResponse]:
+        resp = await self.generate(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            temperature=temperature,
+        )
+        if resp.content:
+            words = resp.content.split(" ")
+            for idx, word in enumerate(words):
+                yield word if idx == len(words) - 1 else f"{word} "
+        yield resp
+
 
 class RecordingModelProvider:
     """Decorator that records every LLM request/response pair to a JSONL file for auditing & evals."""
@@ -74,6 +101,23 @@ class RecordingModelProvider:
         self.model_name = inner.model_name
         self._record_path = record_path
         self._record_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _record(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec] | None,
+        system_prompt: str,
+        response: ModelResponse,
+    ) -> None:
+        entry = {
+            "model": self.model_name,
+            "system_prompt_len": len(system_prompt),
+            "messages": [m.model_dump() for m in messages],
+            "tools": [t.name for t in (tools or [])],
+            "response": response.model_dump(),
+        }
+        with self._record_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     async def generate(
         self,
@@ -88,13 +132,22 @@ class RecordingModelProvider:
             system_prompt=system_prompt,
             temperature=temperature,
         )
-        entry = {
-            "model": self.model_name,
-            "system_prompt_len": len(system_prompt),
-            "messages": [m.model_dump() for m in messages],
-            "tools": [t.name for t in (tools or [])],
-            "response": response.model_dump(),
-        }
-        with self._record_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self._record(messages, tools, system_prompt, response)
         return response
+
+    async def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec] | None = None,
+        system_prompt: str = "",
+        temperature: float = 0.1,
+    ) -> AsyncIterator[str | ModelResponse]:
+        async for item in self._inner.generate_stream(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            temperature=temperature,
+        ):
+            if isinstance(item, ModelResponse):
+                self._record(messages, tools, system_prompt, item)
+            yield item
